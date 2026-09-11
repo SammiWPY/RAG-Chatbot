@@ -4,6 +4,12 @@ A complete, working reference implementation of a Retrieval-Augmented Generation
 (RAG) chatbot: PDF ingestion → recursive chunking → local embeddings (FAISS) →
 LLaMA 3 generation via Groq → SQLite query logging → Streamlit dashboard.
 
+Project Preview:
+<img width="1600" height="939" alt="image" src="https://github.com/user-attachments/assets/d4739eae-24fa-4c54-9396-5c04f0f99d03" />
+<img width="1600" height="924" alt="image" src="https://github.com/user-attachments/assets/547763ca-bd0f-42bd-b5e5-9cfbc2c07fb2" />
+
+
+
 ```
 rag-chatbot/
 ├── data/                 # put your source PDFs here
