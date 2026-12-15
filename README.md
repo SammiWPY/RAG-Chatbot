@@ -1,296 +1,101 @@
-# RAG Q&A Chatbot — Full Implementation Guide
+# RAG Q&A Chatbot
 
-A complete, working reference implementation of a Retrieval-Augmented Generation
-(RAG) chatbot: PDF ingestion → recursive chunking → local embeddings (FAISS) →
-LLaMA 3 generation via Groq → SQLite query logging → Streamlit dashboard.
+A chatbot that answers questions about your own PDFs. It finds the most relevant passages in the documents, passes them to a language model, and shows which file and page each passage came from.
 
-Project Preview:
-<img width="1600" height="939" alt="image" src="https://github.com/user-attachments/assets/d4739eae-24fa-4c54-9396-5c04f0f99d03" />
-<img width="1600" height="924" alt="image" src="https://github.com/user-attachments/assets/547763ca-bd0f-42bd-b5e5-9cfbc2c07fb2" />
+I built it to learn how retrieval-augmented generation (RAG) works end to end, from splitting documents to monitoring response times.
 
+<img width="1600" alt="Chat page answering the question 'what do I need to submit' with a table, next to a settings sidebar" src="https://github.com/user-attachments/assets/d4739eae-24fa-4c54-9396-5c04f0f99d03" />
 
+<img width="1600" alt="Monitoring dashboard showing the number of queries, average latency and a latency chart" src="https://github.com/user-attachments/assets/547763ca-bd0f-42bd-b5e5-9cfbc2c07fb2" />
 
-```
-rag-chatbot/
-├── data/                 # put your source PDFs here
-├── vectorstore/          # FAISS index gets saved here (generated)
-├── logs/                 # SQLite query log (generated)
-├── config.py             # all tunable parameters live here
-├── ingest.py             # PDF -> chunks -> embeddings -> FAISS index
-├── chain.py              # retrieval + LLaMA 3 (Groq) generation chain
-├── logger.py              # SQLite logging + latency timer
-├── interface.py                 # Streamlit chat UI
-├── dashboard.py            # Streamlit monitoring dashboard
-├── requirements.txt
-└── .env.example
-```
+## Features
 
----
+- Answers questions using only the uploaded documents, and is told to say it doesn't know when the answer isn't there
+- Shows the retrieved passages with their file name and page number
+- Times retrieval and generation separately for every question
+- Logs each question and answer to SQLite
+- Displays query counts and response times on a Streamlit dashboard
 
-## 1. Architecture overview
+## How it works
 
 ```
-                ┌─────────────┐
-   PDFs  ─────► │   ingest.py │
-                └──────┬──────┘
-                       │ RecursiveCharacterTextSplitter
-                       ▼
-              chunks (LangChain Documents)
-                       │ all-MiniLM-L6-v2 (HuggingFace, local, CPU)
-                       ▼
-                FAISS vector index  ──► saved to vectorstore/
-                       │
-                       ▼ (at query time)
-   User Q ──► retriever.invoke() ──► top-k chunks ──► prompt ──► Groq LLaMA 3
-                       │                                            │
-                       ▼                                            ▼
-                latency timer                                   answer
-                       │                                            │
-                       └────────────► logger.py → SQLite ◄──────────┘
-                                             │
-                                             ▼
-                                  dashboard.py (Streamlit)
+Prepare:  PDFs -> text chunks -> embeddings -> FAISS index
+Answer:   question -> 4 closest chunks -> prompt -> LLM on Groq -> answer
+                                                                     |
+                                                  SQLite log -> dashboard
 ```
 
-Two Streamlit apps sit on top of the same core: `interface.py` (the chat interface
-end users interact with) and `dashboard.py` (the internal monitoring view).
-Both import `chain.py`, so there is exactly one retrieval/generation
-implementation to maintain.
-
----
-
-## 2. Prerequisites
-
-- Python 3.10+
-- A free [Groq API key](https://console.groq.com/keys) (Groq hosts LLaMA 3
-  inference and gives very low latency + a generous free tier)
-- ~1–2 GB free disk for the embedding model + FAISS index (varies with corpus size)
-
----
-
-## 3. Setup
-
-```bash
-# 1. Clone/create the project folder and enter it
-cd rag-chatbot
-
-# 2. Create a virtual environment
-python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
-
-# 3. Install dependencies
-pip install -r requirements.txt
-
-# 4. Configure your API key
-cp .env.example .env
-# then edit .env and paste your GROQ_API_KEY
-```
-
-`requirements.txt` pins the key libraries:
-
-```
-langchain, langchain-community, langchain-groq, langchain-huggingface
-faiss-cpu
-sentence-transformers
-pypdf
-streamlit
-python-dotenv
-pandas, plotly
-```
-
----
-
-## 4. Step-by-step implementation
-
-### 4.1 Ingestion pipeline (`ingest.py`)
-
-This is the "AI Solution Prototyping" piece — PDF ingestion, recursive
-chunking, and local embeddings into FAISS.
-
-**Load PDFs.** `DirectoryLoader` + `PyPDFLoader` walks `data/` and loads every
-PDF page as a LangChain `Document`, preserving `source` and `page` metadata
-(used later to cite sources in the UI).
-
-**Recursive chunking.** `RecursiveCharacterTextSplitter` tries to split on
-paragraph breaks first (`\n\n`), then sentence breaks, then words — only
-falling back to a hard character cut as a last resort. This keeps chunks
-semantically coherent, which matters a lot for retrieval quality. The two
-knobs you'll tune during evaluation:
-
-- `chunk_size` — larger chunks retain more context per chunk but reduce
-  retrieval precision and use more tokens per LLM call
-- `chunk_overlap` — higher overlap reduces the chance a fact gets split
-  across a chunk boundary, at the cost of redundant storage/embedding time
-
-**Local embeddings.** `all-MiniLM-L6-v2` via `HuggingFaceEmbeddings` runs
-entirely on CPU with no external API call — fast, free, and deterministic,
-which is why it's a common default for prototyping RAG pipelines.
-Embeddings are normalized so FAISS's default L2 index behaves like cosine
-similarity.
-
-**FAISS index.** `FAISS.from_documents(...)` builds an in-memory index, then
-`save_local()` persists it to disk so you don't have to re-embed on every
-app restart.
-
-Run it:
-
-```bash
-# Drop PDFs into data/, then:
-python ingest.py
-
-# Experiment with chunking parameters:
-python ingest.py --chunk_size 500  --chunk_overlap 50
-python ingest.py --chunk_size 1500 --chunk_overlap 200
-```
-
-Each run overwrites `vectorstore/` with the new index — for a real sweep,
-save each run to a differently-named `--persist_dir` and evaluate both (see
-§6).
-
-### 4.2 Retrieval + generation chain (`rag_chain.py`)
-
-This is the "AI Tool Evaluation" piece — prompting LLaMA 3 through Groq and
-measuring output quality/latency.
-
-- `load_vectorstore()` reloads the persisted FAISS index with the *same*
-  embedding model used at ingestion time (embeddings from different models
-  aren't compatible with each other).
-- `build_chain()` wires up a LangChain **LCEL** pipeline:
-  `retriever → format_docs → prompt → ChatGroq(llama-3.1-8b-instant) → StrOutputParser`.
-  The system prompt instructs the model to answer only from retrieved
-  context and say "I don't know" rather than hallucinate.
-- `answer_question()` wraps retrieval and generation each in a `Timer`
-  (see `logger.py`) and writes a row to SQLite via `log_query()` — this is
-  the automated logging described in your bullet.
-
-Swap `LLM_MODEL_NAME` in `config.py` to `llama-3.1-70b-versatile` for higher
-quality at higher latency/cost — a good axis to A/B alongside chunking.
-
-Quick CLI test once you have an index:
-
-```bash
-python rag_chain.py
-```
-
-### 4.3 Logging (`logger.py`)
-
-A minimal SQLite wrapper. `init_db()` creates `query_logs` if it doesn't
-exist (idempotent, safe to call every request). Each row captures:
-
-| column | purpose |
+| File | What it does |
 |---|---|
-| `timestamp` | when the query happened |
-| `question` / `answer` | full text for auditing/QA |
-| `retrieved_chunks` | how many chunks the retriever returned |
-| `retrieval_latency_ms` / `generation_latency_ms` / `total_latency_ms` | performance monitoring |
-| `top_source` | which document the top-ranked chunk came from |
-| `chunk_size` / `chunk_overlap` | which ingestion config produced the index in use, so you can compare configs later |
+| `ingest.py` | Loads the PDFs, splits them into chunks and builds the FAISS index |
+| `chain.py` | Retrieves the closest chunks and asks the model for an answer |
+| `interface.py` | Streamlit chat page |
+| `logger.py` | Times each step and saves the query to SQLite |
+| `dashboard.py` | Streamlit monitoring page |
+| `config.py` | Model, chunking, retrieval and prompt settings |
+| `chain_draft/` | My first step-by-step version, kept for reference |
 
-`Timer` is a tiny context manager using `time.perf_counter()` for
-millisecond-precision latency measurement.
+## Built with
 
-### 4.4 Chat UI (`interface.py`)
+Python, LangChain, FAISS, Hugging Face `all-MiniLM-L6-v2` embeddings, Groq API, SQLite, Streamlit, pandas and Plotly
 
-A Streamlit chat app:
-- Caches the loaded vectorstore/chain with `@st.cache_resource` so the
-  embedding model and FAISS index load once per session, not per message.
-- Renders conversation history with `st.chat_message`.
-- On each question, calls `answer_question()`, displays the answer, and
-  shows retrieved source chunks + per-stage latency in an expander for
-  transparency.
+## Design choices
 
-Run it:
+- **Local embeddings.** The embedding model runs on the CPU, so building the index doesn't need a paid API.
+- **Chunks of 1,500 characters with a 150-character overlap.** My first version used 1,000. The splitter tries paragraph breaks first, then lines and sentences, to keep related text together.
+- **Retrieval kept separate from generation.** This lets the app time each step, so it's clear which one is slow.
+- **Settings in one file.** Chunk size, model and prompt can be changed in `config.py` without touching the rest of the code.
 
-```bash
-streamlit run interface.py
-```
+## Run it yourself
 
-### 4.5 Monitoring dashboard (`dashboard.py`)
+You need Python and a [Groq API key](https://console.groq.com/keys). These commands are for Windows PowerShell.
 
-Reads directly from the SQLite log and renders:
-- Headline metrics (query count, average latency by stage)
-- A latency-over-time line chart
-- A histogram of chunks retrieved per query
-- A bar chart of most-frequently-retrieved source documents
-- A table comparing average latency across different `chunk_size`/`chunk_overlap`
-  configurations you've tested — directly supporting the "identify the
-  best-performing configuration" workflow
-- A raw recent-queries table for spot-checking answer quality
+1. Clone the project and install the packages:
 
-Run it (in a second terminal, alongside `interface.py`):
-
-```bash
-streamlit run dashboard.py
-```
-
----
-
-## 5. End-to-end quick start
-
-```bash
-# 1. Install deps + set API key (see §3)
-
-# 2. Add PDFs
-cp your_files/*.pdf data/
-
-# 3. Build the vector index
-python ingest.py
-
-# 4. Launch the chatbot
-streamlit run interface.py
-
-# 5. In a second terminal, launch monitoring
-streamlit run dashboard.py
-```
-
-Ask a few questions in the chat UI, then flip to the dashboard tab to see
-the logged latency/retrieval metrics update.
-
----
-
-## 6. Running a chunking parameter sweep (evaluation workflow)
-
-To reproduce the "testing accuracy and relevance across varied chunking
-parameters" step systematically:
-
-1. Build multiple indices into separate folders:
-   ```bash
-   python ingest.py --chunk_size 500  --chunk_overlap 50  --persist_dir vectorstore_500_50
-   python ingest.py --chunk_size 1000 --chunk_overlap 150 --persist_dir vectorstore_1000_150
-   python ingest.py --chunk_size 1500 --chunk_overlap 200 --persist_dir vectorstore_1500_200
+   ```powershell
+   git clone https://github.com/SammiWPY/RAG-Chatbot.git
+   cd RAG-Chatbot
+   python -m venv venv
+   venv\Scripts\activate
+   pip install -r requirements.txt
+   mkdir data, logs
    ```
-2. Point `VECTORSTORE_DIR` in `config.py` (or an env var override) at each
-   in turn, run the same fixed set of evaluation questions through
-   `rag_chain.py`, and let `logger.py` capture `chunk_size`/`chunk_overlap`
-   alongside latency for each run.
-3. Use the dashboard's "Latency by chunking configuration" table, plus
-   manual review of the `answer` column in `query_logs`, to pick the
-   configuration with the best relevance/latency trade-off.
 
----
+2. Create a file called `.env` in the project folder with your key:
 
-## 7. Extending this project
+   ```
+   GROQ_API_KEY=your_key_here
+   ```
 
-- **Streaming responses:** swap `StrOutputParser()`'s `.invoke()` for
-  `.stream()` in `rag_chain.py` and use `st.write_stream()` in `app.py`.
-- **Re-ranking:** add a cross-encoder re-ranker (e.g.
-  `sentence-transformers/ms-marco-MiniLM-L-6-v2`) after FAISS retrieval to
-  improve precision on larger corpora.
-- **Multi-format ingestion:** extend `ingest.py` with additional LangChain
-  loaders (`UnstructuredWordDocumentLoader`, `WebBaseLoader`, etc.) beyond PDFs.
-- **Answer quality scoring:** log a thumbs-up/down in the Streamlit chat and
-  store it as an extra SQLite column to build a feedback loop.
-- **Swap vector stores:** the same LCEL chain works with Chroma, Pinecone,
-  or Weaviate — only `ingest.py`/`rag_chain.py`'s store construction changes.
+3. Put your PDFs in `data/`, then build the index:
 
----
+   ```powershell
+   python ingest.py
+   ```
 
-## 8. Troubleshooting
+4. Start the chatbot:
 
-| Symptom | Likely cause / fix |
-|---|---|
-| `FileNotFoundError: No PDFs found` | Add at least one `.pdf` to `data/` before running `ingest.py` |
-| `GROQ_API_KEY is not set` | Copy `.env.example` to `.env` and paste your key |
-| Retrieval returns irrelevant chunks | Try a smaller `chunk_size` (more precise chunks) or increase `RETRIEVER_TOP_K` |
-| Answers ignore document content | Check the system prompt is being passed — verify with `python rag_chain.py` directly |
-| `allow_dangerous_deserialization` error | Required flag for loading local FAISS pickles you created yourself — safe here since you control the file |
+   ```powershell
+   streamlit run interface.py
+   ```
+
+5. To see the dashboard, run this in a second terminal after asking a question:
+
+   ```powershell
+   streamlit run dashboard.py
+   ```
+
+To try other chunk sizes, rebuild the index and restart the chatbot:
+
+```powershell
+python ingest.py --chunk_size 500 --chunk_overlap 50
+```
+
+If Groq no longer offers the model in `config.py`, change `LLM_MODEL_NAME` to one available on your account.
+
+## Limitations and next steps
+
+- Each question is answered on its own, so the chatbot doesn't remember earlier messages.
+- It can't read scanned PDFs that have no text layer.
+- The log doesn't record the chunk settings or source files yet, so the dashboard can't compare them.
+- I compared answers by hand. Next, I'd like to build a fixed set of test questions to measure accuracy.
